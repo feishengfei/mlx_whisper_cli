@@ -385,6 +385,50 @@ def process_single_file(
     print(f"📄输出字幕文件: {final_out.resolve()}")
     return final_out
 
+# ---------- 新增：可供外部import调用的批量处理函数 ----------
+def batch_process_files(
+    file_list,
+    model_dir,
+    out_format,
+    language,
+    word_timestamps,
+    verbose,
+    no_split_subtitle,
+    lrc_title="",
+    lrc_artist="",
+    lrc_album="",
+    lrc_by="MLX‑Whisper‑CLI"
+):
+    """
+    供外部wrapper导入调用
+    file_list: list[Path|str] 文件路径列表
+    返回 (success_count, fail_count)
+    """
+    success_count = 0
+    fail_count = 0
+    for file_item in file_list:
+        audio_path = Path(file_item).expanduser().resolve()
+        try:
+            process_single_file(
+                model_dir=str(model_dir),
+                audio_file=audio_path,
+                out_format=out_format,
+                language=language,
+                word_timestamps=word_timestamps,
+                verbose=verbose,
+                lrc_title=lrc_title,
+                lrc_artist=lrc_artist,
+                lrc_album=lrc_album,
+                lrc_by=lrc_by,
+                no_split_subtitle=no_split_subtitle
+            )
+            success_count += 1
+        except Exception as e:
+            print(f"\n❌ 文件处理失败 [{audio_path.name}] : {str(e)}")
+            import traceback
+            traceback.print_exc()
+            fail_count += 1
+    return success_count, fail_count
 
 def main():
     parser = argparse.ArgumentParser(
@@ -460,31 +504,21 @@ def main():
     if not config_json.exists():
         raise FileNotFoundError(f"模型目录缺少config.json，请检查：{config_json}")
 
-    success_count = 0
-    fail_count = 0
-    for file_item in args.audio_files:
-        audio_path = Path(file_item).expanduser().resolve()
-        try:
-            process_single_file(
-                model_dir=str(model_path),
-                audio_file=audio_path,
-                out_format=args.out_format,
-                language=args.language,
-                word_timestamps=args.word_timestamps,
-                verbose=args.verbose,
-                lrc_title=args.lrc_title,
-                lrc_artist=args.lrc_artist,
-                lrc_album=args.lrc_album,
-                lrc_by=args.lrc_by,
-                no_split_subtitle=args.no_split_subtitle
-            )
-            success_count += 1
-        except Exception as e:
-            print(f"\n❌ 文件处理失败 [{audio_path.name}] : {str(e)}")
-            import traceback
-            traceback.print_exc()
-            fail_count += 1
-            # 单文件出错继续下一个，不整体退出
+    # 复用抽出来的公共批量函数
+    success_count, fail_count = batch_process_files(
+        file_list=args.audio_files,
+        model_dir=model_path,
+        out_format=args.out_format,
+        language=args.language,
+        word_timestamps=args.word_timestamps,
+        verbose=args.verbose,
+        no_split_subtitle=args.no_split_subtitle,
+        lrc_title=args.lrc_title,
+        lrc_artist=args.lrc_artist,
+        lrc_album=args.lrc_album,
+        lrc_by=args.lrc_by
+    )
+
     print(f"\n{'='*70}")
     print(f"🏁批量任务结束；成功：{success_count} 个，失败：{fail_count} 个")
     print(f"{'='*70}")
