@@ -84,25 +84,27 @@ def split_by_text_ratio_interpolate(seg_items, max_chars: int, max_dur: float, p
         if not full_text or seg_total_dur <= 1e-6:
             out.append({"start": seg_start, "end": seg_end, "text": full_text})
             continue
+
         pieces = []
-        buf = []
-        for ch in full_text:
-            buf.append(ch)
-            buf_str = "".join(buf)
-            if ch in punct_set or len(buf_str) >= max_chars:
-                piece = buf_str.strip()
-                while len(piece) > 0 and piece[-1] in punct_set and piece[-1] not in TRIM_PUNCT_EXCEPT:
-                    piece = piece[:-1].strip()
-                if piece:
-                    pieces.append(piece)
-                buf.clear()
-        if buf:
-            piece = "".join(buf).strip()
-            if piece:
-                pieces.append(piece)
+        pos = 0
+        text_len = len(full_text)
+        while pos < text_len:
+            end_pos = pos + max_chars
+            # 还没到末尾，且不是标点；英文找最近空格做断词边界
+            if end_pos < text_len:
+                # 在[pos, end_pos]区间倒序查找空格
+                space_idx = full_text.rfind(" ", pos, end_pos)
+                if space_idx > pos:
+                    end_pos = space_idx + 1
+            chunk = full_text[pos:end_pos].strip()
+            if chunk:
+                pieces.append(chunk)
+            pos = end_pos
+
         if len(pieces) == 0:
             out.append({"start": seg_start, "end": seg_end, "text": full_text})
             continue
+
         total_char = sum(len(p) for p in pieces)
         cur_t = seg_start
         for piece in pieces:
