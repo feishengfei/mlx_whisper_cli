@@ -6,6 +6,7 @@ Apple Silicon Mac only, MLX‑Whisper backend
 ✅支持视频mp4/mov/mkv（依赖系统已安装ffmpeg），自动提取音频临时wav
 支持 word‑timestamps 单词粒度时间戳；自动字幕切分
 ✅支持批量传入多个音频/视频文件逐个处理
+✅新增后置合并连续相同文本片段；新增短碎片降噪
 """
 import argparse
 import json
@@ -14,19 +15,31 @@ import subprocess
 from pathlib import Path
 import soundfile as sf
 from mlx_whisper import transcribe
+
 # ====================== 字幕常量（与comfyui节点保持完全一致） ==================
-SUBTITLE_MAX_CHARS = 35
+SUBTITLE_MAX_CHARS = 70
 SUBTITLE_MAX_DURATION_S = 6.0
 SUBTITLE_SPLIT_PUNCT = "，。！？；"
 SUBTITLE_SPLIT_PUNCT_EN = ",.!?;"
 TRIM_PUNCT_EXCEPT = "！？!?"
+
+# 后置合并配置：切分完成后合并连续相同文本片段
+MERGE_POST_CONSECUTIVE_SAME = True
+POST_MERGE_MAX_GAP = 0.8   # 两段之间间隙大于该秒数，即使文本相同也不合并
+
+# 短碎片降噪配置
+DENOISE_MIN_DUR = 0.25
+DENOISE_MAX_GAP = 0.25
+
 # 默认本地模型目录
 DEFAULT_MODEL_DIR = "/Users/felix/mlx/whisper-large-v3-turbo"
+
 # 支持的视频后缀，ffmpeg提取音频
 VIDEO_SUFFIXES = {".mp4", ".mov", ".mkv", ".avi", ".flv", ".webm"}
 # 原生支持音频后缀
 AUDIO_SUFFIXES = {".wav", ".mp3", ".m4a", ".flac"}
 ALL_SUPPORTED = VIDEO_SUFFIXES.union(AUDIO_SUFFIXES)
+
 
 def check_ffmpeg_available() -> bool:
     """检查系统PATH是否存在ffmpeg"""
@@ -40,6 +53,7 @@ def check_ffmpeg_available() -> bool:
         return True
     except (subprocess.CalledProcessError, FileNotFoundError):
         return False
+
 
 def extract_audio_from_video(video_path: Path, out_wav: Path):
     """
@@ -67,10 +81,9 @@ def extract_audio_from_video(video_path: Path, out_wav: Path):
             f"ffmpeg提取音频失败!\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
         )
 
-# ------------------------------ 字幕工具函数，和nodes.py保持同源 ------------------------------
+
 def split_by_text_ratio_interpolate(seg_items, max_chars: int, max_dur: float, puncts: str):
     out = []
-    punct_set = set(puncts)
     for seg in seg_items:
         if isinstance(seg, dict):
             seg_start = seg.get("start", 0.0)
@@ -90,9 +103,7 @@ def split_by_text_ratio_interpolate(seg_items, max_chars: int, max_dur: float, p
         text_len = len(full_text)
         while pos < text_len:
             end_pos = pos + max_chars
-            # 还没到末尾，且不是标点；英文找最近空格做断词边界
             if end_pos < text_len:
-                # 在[pos, end_pos]区间倒序查找空格
                 space_idx = full_text.rfind(" ", pos, end_pos)
                 if space_idx > pos:
                     end_pos = space_idx + 1
@@ -116,19 +127,86 @@ def split_by_text_ratio_interpolate(seg_items, max_chars: int, max_dur: float, p
             cur_t = p_end
     return out
 
+
+def denoise_overlap_fragments(seg_list, min_dur: float = 0.25, max_gap: float = 0.25):
+    """
+    降噪：吃掉whisper输出大量毫秒级重叠碎片段
+    规则：片段时长<min_dur，且与上一条间隙<=max_gap，就合并文本，继承end时间；
+    适合处理：一堆0.0x秒抖动碎片，文本不一定相同。
+    """
+    if not seg_list:
+        return []
+    res = []
+    for seg in seg_list:
+        s = seg["start"]
+        e = seg["end"]
+        txt = seg["text"]
+        dur = e - s
+        if not res:
+            res.append({"start": s, "end": e, "text": txt})
+            continue
+        last = res[-1]
+        gap = s - last["end"]
+        # 当前是极短碎片，时间紧贴上一条：文本拼接，更新结束时间
+        if dur < min_dur and gap <= max_gap:
+            last["end"] = e
+            last["text"] = last["text"].strip() + " " + txt.strip()
+        else:
+            res.append({"start": s, "end": e, "text": txt})
+    return res
+
+
+def merge_post_process(seg_list, max_gap: float):
+    """
+    后置后处理：合并【连续、文本strip后完全一致、时间间隙小于max_gap】的片段
+    后置模式：丢弃合并后片段的words字段；原始raw_whisper_segments会完整保存在json输出
+    """
+    if not seg_list:
+        return []
+    result = []
+    for seg in seg_list:
+        current_text = seg["text"].strip()
+        current_start = seg["start"]
+        current_end = seg["end"]
+        # 列表为空直接压入第一条
+        if not result:
+            result.append({
+                "start": current_start,
+                "end": current_end,
+                "text": seg["text"],
+            })
+            continue
+        last = result[-1]
+        last_text = last["text"].strip()
+        gap = current_start - last["end"]
+        # 全部条件满足：连续、文本相同、间隙在阈值内 → 合并，更新end时间
+        if last_text == current_text and gap <= max_gap:
+            last["end"] = current_end
+        else:
+            result.append({
+                "start": current_start,
+                "end": current_end,
+                "text": seg["text"],
+            })
+    return result
+
+
 def format_timestamp(seconds: float) -> str:
     hours = int(seconds // 3600)
     minutes = int((seconds % 3600) // 60)
     sec = seconds % 60
     return f"{hours:02d}:{minutes:02d}:{sec:06.3f}".replace(".", ",")
 
+
 def format_vtt_timestamp(seconds: float) -> str:
     return format_timestamp(seconds).replace(",", ".")
+
 
 def format_lrc_timestamp(seconds: float) -> str:
     mm = int(seconds // 60)
     ss = seconds % 60
     return f"{mm:02d}:{ss:05.2f}"
+
 
 def save_as_lrc(all_segments, output_path: Path, title: str = "", artist: str = "", album: str = "", lrc_by: str = ""):
     lrc_lines = []
@@ -164,10 +242,12 @@ def save_as_lrc(all_segments, output_path: Path, title: str = "", artist: str = 
     with open(output_path, "w", encoding="utf-8") as f:
         f.write(lrc_content)
 
+
 def save_as_txt_merged(all_segments, output_path: Path):
     full_text = "\n".join(s["text"].strip() for s in all_segments)
     with open(output_path, "w", encoding="utf-8") as f:
         f.write(full_text)
+
 
 def save_as_srt_merged(all_segments, output_path: Path):
     lines = []
@@ -178,6 +258,7 @@ def save_as_srt_merged(all_segments, output_path: Path):
     with open(output_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
 
+
 def save_as_vtt_merged(all_segments, output_path: Path):
     lines = ["WEBVTT", ""]
     for idx, seg in enumerate(all_segments, start=1):
@@ -187,6 +268,7 @@ def save_as_vtt_merged(all_segments, output_path: Path):
     with open(output_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
 
+
 def save_as_json_merged(raw_whisper_result, processed_segments, output_path: Path):
     payload = {
         "full_text": raw_whisper_result.get("text", "").strip(),
@@ -195,6 +277,7 @@ def save_as_json_merged(raw_whisper_result, processed_segments, output_path: Pat
     }
     with open(output_path, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
+
 
 def process_single_file(
     model_dir: str,
@@ -246,6 +329,7 @@ def process_single_file(
             verbose=verbose
         )
         raw_segments = result.get("segments", [])
+
         if not no_split_subtitle:
             all_punct = SUBTITLE_SPLIT_PUNCT + SUBTITLE_SPLIT_PUNCT_EN
             local_segs = split_by_text_ratio_interpolate(
@@ -254,7 +338,15 @@ def process_single_file(
                 max_dur=SUBTITLE_MAX_DURATION_S,
                 puncts=all_punct
             )
+            # 第一步：降噪，吃掉毫秒级毛刺碎片
+            local_segs = denoise_overlap_fragments(local_segs, min_dur=DENOISE_MIN_DUR, max_gap=DENOISE_MAX_GAP)
+            # 第二步：原有逻辑，只合并文本完全一模一样的连续片段
+            if MERGE_POST_CONSECUTIVE_SAME:
+                all_segments = merge_post_process(local_segs, max_gap=POST_MERGE_MAX_GAP)
+            else:
+                all_segments = local_segs
         else:
+            # no‑split‑subtitle模式：完全不切分，跳过后置合并与降噪，保留原始
             local_segs = []
             for seg in raw_segments:
                 d = {
@@ -265,10 +357,10 @@ def process_single_file(
                 }
                 if d["text"]:
                     local_segs.append(d)
-        all_segments = local_segs
+            all_segments = local_segs
+
         print(f"\n✅识别完成；有效字幕段：{len(all_segments)}")
     # 退出临时目录块，临时wav自动被删除
-    # ⚠️输出字幕文件名使用**原始视频文件名**，不是临时wav
     out_base = original_parent / original_stem
     if out_format == "txt":
         save_as_txt_merged(all_segments, Path(f"{out_base}.txt"))
@@ -292,6 +384,7 @@ def process_single_file(
     final_out = Path(f"{out_base}.{out_format}")
     print(f"📄输出字幕文件: {final_out.resolve()}")
     return final_out
+
 
 def main():
     parser = argparse.ArgumentParser(
@@ -342,7 +435,7 @@ def main():
         "--no-split-subtitle",
         action="store_true",
         default=False,
-        help="关闭自动字幕切分，输出原始ASR segment，调试用"
+        help="关闭自动字幕切分，输出原始ASR segment，调试用；同时跳过后置合并、降噪逻辑"
     )
     # LRC元标签
     parser.add_argument("--lrc-title", default="", help="LRC ti标题标签，仅‑‑out‑format=lrc生效")
@@ -355,8 +448,9 @@ def main():
     print(f"🔧 使用模型目录: {args.model_dir}")
     if not args.no_split_subtitle:
         print(f"✂️ 字幕自动切分开启 max_chars={SUBTITLE_MAX_CHARS}, max_dur={SUBTITLE_MAX_DURATION_S}s")
+        print(f"🔗 后置合并连续相同片段开启，最大间隙 {POST_MERGE_MAX_GAP}s，碎片降噪 min_dur={DENOISE_MIN_DUR}")
     else:
-        print(f"⚠️ 字幕自动切分已关闭，输出原始segments")
+        print(f"⚠️ 字幕自动切分已关闭，输出原始segments，跳过后置合并与降噪")
 
     # 简单校验模型目录存在
     model_path = Path(args.model_dir)
@@ -391,12 +485,13 @@ def main():
             traceback.print_exc()
             fail_count += 1
             # 单文件出错继续下一个，不整体退出
-
     print(f"\n{'='*70}")
     print(f"🏁批量任务结束；成功：{success_count} 个，失败：{fail_count} 个")
     print(f"{'='*70}")
     if fail_count > 0:
         raise SystemExit(1)
 
+
 if __name__ == "__main__":
+    import pysrt
     main()
