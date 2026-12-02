@@ -1,0 +1,400 @@
+#!/usr/bin/env python3
+"""
+MLX‑Whisper Single File CLI
+Apple Silicon Mac only, MLX‑Whisper backend
+输出字幕格式：txt / srt / vtt / json / lrc
+✅支持视频mp4/mov/mkv（依赖系统已安装ffmpeg），自动提取音频临时wav
+支持 word‑timestamps 单词粒度时间戳；自动字幕切分
+✅支持批量传入多个音频/视频文件逐个处理
+"""
+import argparse
+import json
+import tempfile
+import subprocess
+from pathlib import Path
+import soundfile as sf
+from mlx_whisper import transcribe
+# ====================== 字幕常量（与comfyui节点保持完全一致） ==================
+SUBTITLE_MAX_CHARS = 35
+SUBTITLE_MAX_DURATION_S = 6.0
+SUBTITLE_SPLIT_PUNCT = "，。！？；"
+SUBTITLE_SPLIT_PUNCT_EN = ",.!?;"
+TRIM_PUNCT_EXCEPT = "！？!?"
+# 默认本地模型目录
+DEFAULT_MODEL_DIR = "/Users/felix/mlx/whisper-large-v3-turbo"
+# 支持的视频后缀，ffmpeg提取音频
+VIDEO_SUFFIXES = {".mp4", ".mov", ".mkv", ".avi", ".flv", ".webm"}
+# 原生支持音频后缀
+AUDIO_SUFFIXES = {".wav", ".mp3", ".m4a", ".flac"}
+ALL_SUPPORTED = VIDEO_SUFFIXES.union(AUDIO_SUFFIXES)
+
+def check_ffmpeg_available() -> bool:
+    """检查系统PATH是否存在ffmpeg"""
+    try:
+        subprocess.run(
+            ["ffmpeg", "-version"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True
+        )
+        return True
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return False
+
+def extract_audio_from_video(video_path: Path, out_wav: Path):
+    """
+    ffmpeg提取视频中的音频，输出16000Hz 单声道wav，whisper标准输入
+    """
+    cmd = [
+        "ffmpeg",
+        "-y",  # 覆盖输出，不交互询问
+        "-i", str(video_path),
+        "-vn",  # 关闭视频流，只输出音频
+        "-acodec", "pcm_s16le",
+        "-ar", "16000",  # 采样率16k
+        "-ac", "1",  # 单声道
+        str(out_wav)
+    ]
+    print(f"📽️  ffmpeg提取音频 → {out_wav.name}")
+    result = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"ffmpeg提取音频失败!\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
+        )
+
+# ------------------------------ 字幕工具函数，和nodes.py保持同源 ------------------------------
+def split_by_text_ratio_interpolate(seg_items, max_chars: int, max_dur: float, puncts: str):
+    out = []
+    punct_set = set(puncts)
+    for seg in seg_items:
+        if isinstance(seg, dict):
+            seg_start = seg.get("start", 0.0)
+            seg_end = seg.get("end", 0.0)
+            full_text = seg.get("text", "").strip()
+        else:
+            seg_start = getattr(seg, "start", 0.0)
+            seg_end = getattr(seg, "end", 0.0)
+            full_text = getattr(seg, "text", "").strip()
+        seg_total_dur = seg_end - seg_start
+        if not full_text or seg_total_dur <= 1e-6:
+            out.append({"start": seg_start, "end": seg_end, "text": full_text})
+            continue
+        pieces = []
+        buf = []
+        for ch in full_text:
+            buf.append(ch)
+            buf_str = "".join(buf)
+            if ch in punct_set or len(buf_str) >= max_chars:
+                piece = buf_str.strip()
+                while len(piece) > 0 and piece[-1] in punct_set and piece[-1] not in TRIM_PUNCT_EXCEPT:
+                    piece = piece[:-1].strip()
+                if piece:
+                    pieces.append(piece)
+                buf.clear()
+        if buf:
+            piece = "".join(buf).strip()
+            if piece:
+                pieces.append(piece)
+        if len(pieces) == 0:
+            out.append({"start": seg_start, "end": seg_end, "text": full_text})
+            continue
+        total_char = sum(len(p) for p in pieces)
+        cur_t = seg_start
+        for piece in pieces:
+            char_cnt = len(piece)
+            ratio = char_cnt / total_char
+            piece_dur = seg_total_dur * ratio
+            p_end = cur_t + piece_dur
+            out.append({"start": cur_t, "end": p_end, "text": piece})
+            cur_t = p_end
+    return out
+
+def format_timestamp(seconds: float) -> str:
+    hours = int(seconds // 3600)
+    minutes = int((seconds % 3600) // 60)
+    sec = seconds % 60
+    return f"{hours:02d}:{minutes:02d}:{sec:06.3f}".replace(".", ",")
+
+def format_vtt_timestamp(seconds: float) -> str:
+    return format_timestamp(seconds).replace(",", ".")
+
+def format_lrc_timestamp(seconds: float) -> str:
+    mm = int(seconds // 60)
+    ss = seconds % 60
+    return f"{mm:02d}:{ss:05.2f}"
+
+def save_as_lrc(all_segments, output_path: Path, title: str = "", artist: str = "", album: str = "", lrc_by: str = ""):
+    lrc_lines = []
+    if title.strip():
+        lrc_lines.append(f"[ti:{title.strip()}]")
+    if artist.strip():
+        lrc_lines.append(f"[ar:{artist.strip()}]")
+    if album.strip():
+        lrc_lines.append(f"[al:{album.strip()}]")
+    if lrc_by.strip():
+        lrc_lines.append(f"[by:{lrc_by.strip()}]")
+    if lrc_lines:
+        lrc_lines.append("")
+    for seg in all_segments:
+        seg_start = seg["start"]
+        seg_end = seg["end"]
+        seg_text = seg["text"].rstrip("%").strip()
+        sub_lines = [ln.strip() for ln in seg_text.splitlines() if ln.strip()]
+        if not sub_lines:
+            continue
+        dur_total = seg_end - seg_start
+        line_cnt = len(sub_lines)
+        if line_cnt == 1:
+            t_str = format_lrc_timestamp(seg_start)
+            lrc_lines.append(f"[{t_str}]{sub_lines[0]}")
+        else:
+            step = dur_total / line_cnt
+            for idx, sub_text in enumerate(sub_lines):
+                line_time = seg_start + step * idx
+                t_str = format_lrc_timestamp(line_time)
+                lrc_lines.append(f"[{t_str}]{sub_text}")
+    lrc_content = "\n".join(lrc_lines)
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.write(lrc_content)
+
+def save_as_txt_merged(all_segments, output_path: Path):
+    full_text = "\n".join(s["text"].strip() for s in all_segments)
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.write(full_text)
+
+def save_as_srt_merged(all_segments, output_path: Path):
+    lines = []
+    for idx, seg in enumerate(all_segments, start=1):
+        s = format_timestamp(seg["start"])
+        e = format_timestamp(seg["end"])
+        lines.append(f"{idx}\n{s} --> {e}\n{seg['text'].strip()}\n")
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+
+def save_as_vtt_merged(all_segments, output_path: Path):
+    lines = ["WEBVTT", ""]
+    for idx, seg in enumerate(all_segments, start=1):
+        s = format_vtt_timestamp(seg["start"])
+        e = format_vtt_timestamp(seg["end"])
+        lines.append(f"{idx}\n{s} --> {e}\n{seg['text'].strip()}\n")
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+
+def save_as_json_merged(raw_whisper_result, processed_segments, output_path: Path):
+    payload = {
+        "full_text": raw_whisper_result.get("text", "").strip(),
+        "segments": processed_segments,
+        "raw_whisper_segments": raw_whisper_result.get("segments", [])
+    }
+    with open(output_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+
+def process_single_file(
+    model_dir: str,
+    audio_file: Path,
+    out_format: str,
+    language: str,
+    word_timestamps: bool,
+    verbose: bool,
+    lrc_title: str,
+    lrc_artist: str,
+    lrc_album: str,
+    lrc_by: str,
+    no_split_subtitle: bool
+) -> Path:
+    print(f"\n{'='*60}")
+    print(f"🎵 处理输入文件: {audio_file.resolve()}")
+    print(f"{'='*60}")
+    if not audio_file.is_file():
+        raise FileNotFoundError(f"文件不存在: {audio_file}")
+    suffix = audio_file.suffix.lower()
+    if suffix not in ALL_SUPPORTED:
+        raise RuntimeError(f"不支持的文件后缀 {suffix}；支持音频{list(AUDIO_SUFFIXES)} 视频{list(VIDEO_SUFFIXES)}")
+    # 保存原始文件信息，输出字幕沿用原文件名
+    original_stem = audio_file.stem
+    original_parent = audio_file.parent
+    work_audio_path: Path
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_dir = Path(tmpdir)
+        if suffix in VIDEO_SUFFIXES:
+            # ======视频文件，ffmpeg提取临时wav======
+            if not check_ffmpeg_available():
+                raise RuntimeError("检测不到ffmpeg！解析视频需要系统安装ffmpeg并加入PATH")
+            temp_wav = tmp_dir / "extracted_audio.wav"
+            extract_audio_from_video(audio_file, temp_wav)
+            work_audio_path = temp_wav
+        else:
+            # 普通音频直接使用原文件
+            work_audio_path = audio_file
+        info_obj = sf.info(str(work_audio_path))
+        dur = info_obj.duration
+        print(f"⏱️ 媒体总时长 = {dur:.2f}s")
+        lang_arg = None if language == "auto" else language
+        print(f"🔧 调用mlx‑whisper推理，word_timestamps={word_timestamps}")
+        result = transcribe(
+            audio=str(work_audio_path),
+            path_or_hf_repo=model_dir,
+            word_timestamps=word_timestamps,
+            language=lang_arg,
+            verbose=verbose
+        )
+        raw_segments = result.get("segments", [])
+        if not no_split_subtitle:
+            all_punct = SUBTITLE_SPLIT_PUNCT + SUBTITLE_SPLIT_PUNCT_EN
+            local_segs = split_by_text_ratio_interpolate(
+                raw_segments,
+                max_chars=SUBTITLE_MAX_CHARS,
+                max_dur=SUBTITLE_MAX_DURATION_S,
+                puncts=all_punct
+            )
+        else:
+            local_segs = []
+            for seg in raw_segments:
+                d = {
+                    "start": seg.get("start", 0.0),
+                    "end": seg.get("end", 0.0),
+                    "text": seg.get("text", "").strip(),
+                    "words": seg.get("words", [])
+                }
+                if d["text"]:
+                    local_segs.append(d)
+        all_segments = local_segs
+        print(f"\n✅识别完成；有效字幕段：{len(all_segments)}")
+    # 退出临时目录块，临时wav自动被删除
+    # ⚠️输出字幕文件名使用**原始视频文件名**，不是临时wav
+    out_base = original_parent / original_stem
+    if out_format == "txt":
+        save_as_txt_merged(all_segments, Path(f"{out_base}.txt"))
+    elif out_format == "srt":
+        save_as_srt_merged(all_segments, Path(f"{out_base}.srt"))
+    elif out_format == "vtt":
+        save_as_vtt_merged(all_segments, Path(f"{out_base}.vtt"))
+    elif out_format == "json":
+        save_as_json_merged(result, all_segments, Path(f"{out_base}.json"))
+    elif out_format == "lrc":
+        save_as_lrc(
+            all_segments,
+            Path(f"{out_base}.lrc"),
+            title=lrc_title,
+            artist=lrc_artist,
+            album=lrc_album,
+            lrc_by=lrc_by
+        )
+    else:
+        raise ValueError(f"不支持输出格式 {out_format}")
+    final_out = Path(f"{out_base}.{out_format}")
+    print(f"📄输出字幕文件: {final_out.resolve()}")
+    return final_out
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="MLX‑Whisper CLI：本地ASR听写音频/视频（Apple Silicon only，视频依赖ffmpeg）；支持批量多个文件",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter
+    )
+    parser.add_argument(
+        "audio_files",
+        nargs="+",
+        help="一个或多个输入音频/视频文件路径；支持wav/mp3/m4a；mp4/mov/mkv(需要ffmpeg)"
+    )
+    parser.add_argument(
+        "-m", "--model-dir",
+        default=DEFAULT_MODEL_DIR,
+        help="mlx‑whisper本地HF模型目录"
+    )
+    parser.add_argument(
+        "-f", "--out-format",
+        choices=["txt", "srt", "vtt", "json", "lrc"],
+        default="srt",
+        help="输出字幕格式"
+    )
+    parser.add_argument(
+        "-l", "--language",
+        choices=["auto", "zh", "en", "ja", "ko"],
+        default="zh",
+        help="语言hint；auto自动检测"
+    )
+    parser.add_argument(
+        "--word-timestamps",
+        action="store_true",
+        default=True,
+        help="开启单词级时间戳，仅json输出保存words数组"
+    )
+    parser.add_argument(
+        "--no-word-timestamps",
+        dest="word_timestamps",
+        action="store_false",
+        help="关闭单词粒度时间戳"
+    )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        default=False,
+        help="打印mlx‑whisper内部详细日志"
+    )
+    parser.add_argument(
+        "--no-split-subtitle",
+        action="store_true",
+        default=False,
+        help="关闭自动字幕切分，输出原始ASR segment，调试用"
+    )
+    # LRC元标签
+    parser.add_argument("--lrc-title", default="", help="LRC ti标题标签，仅‑‑out‑format=lrc生效")
+    parser.add_argument("--lrc-artist", default="", help="LRC ar艺术家标签")
+    parser.add_argument("--lrc-album", default="", help="LRC al专辑标签")
+    parser.add_argument("--lrc-by", default="MLX‑Whisper‑CLI", help="LRC by生成工具标识")
+    args = parser.parse_args()
+
+    print(f"🚀 MLX‑Whisper CLI；共 {len(args.audio_files)} 个待处理文件")
+    print(f"🔧 使用模型目录: {args.model_dir}")
+    if not args.no_split_subtitle:
+        print(f"✂️ 字幕自动切分开启 max_chars={SUBTITLE_MAX_CHARS}, max_dur={SUBTITLE_MAX_DURATION_S}s")
+    else:
+        print(f"⚠️ 字幕自动切分已关闭，输出原始segments")
+
+    # 简单校验模型目录存在
+    model_path = Path(args.model_dir)
+    if not model_path.is_dir():
+        raise NotADirectoryError(f"模型目录不存在：{model_path}")
+    config_json = model_path / "config.json"
+    if not config_json.exists():
+        raise FileNotFoundError(f"模型目录缺少config.json，请检查：{config_json}")
+
+    success_count = 0
+    fail_count = 0
+    for file_item in args.audio_files:
+        audio_path = Path(file_item).expanduser().resolve()
+        try:
+            process_single_file(
+                model_dir=str(model_path),
+                audio_file=audio_path,
+                out_format=args.out_format,
+                language=args.language,
+                word_timestamps=args.word_timestamps,
+                verbose=args.verbose,
+                lrc_title=args.lrc_title,
+                lrc_artist=args.lrc_artist,
+                lrc_album=args.lrc_album,
+                lrc_by=args.lrc_by,
+                no_split_subtitle=args.no_split_subtitle
+            )
+            success_count += 1
+        except Exception as e:
+            print(f"\n❌ 文件处理失败 [{audio_path.name}] : {str(e)}")
+            import traceback
+            traceback.print_exc()
+            fail_count += 1
+            # 单文件出错继续下一个，不整体退出
+
+    print(f"\n{'='*70}")
+    print(f"🏁批量任务结束；成功：{success_count} 个，失败：{fail_count} 个")
+    print(f"{'='*70}")
+    if fail_count > 0:
+        raise SystemExit(1)
+
+if __name__ == "__main__":
+    main()
