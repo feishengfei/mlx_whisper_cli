@@ -12,32 +12,154 @@ import argparse
 import json
 import tempfile
 import subprocess
+import gc
 from pathlib import Path
 import soundfile as sf
+import mlx.core as mx
 from mlx_whisper import transcribe
+
 # 幻觉抑制硬编码参数（暂不暴露CLI，如需调参修改此处）
 COMPRESSION_RATIO_THRESHOLD = 2.4
 NO_SPEECH_THRESHOLD = 0.6
+LOGPROB_THRESHOLD = -1.0
+
+# ==== 短重复碎片过滤 ====
+FILTER_SHORT_DUPLICATE_ENABLE = True
+SHORT_DUP_MIN_DUR = 0.40        # 小于该时长才判定为候选短碎片
+SHORT_DUP_MAX_GAP = 0.40        # 和上一条的间隙小于该值才触发过滤
+DEBUG_SHORT_DUP_LOG = True     # 调试打印开关，观察过滤行为
+
+# ==== Buffer缓冲区合并连续完全相同文本（长短片段都生效） ====
+BUFFER_MERGE_SAME_ENABLE = True
+DEBUG_BUFFER_MERGE_LOG = False
+
+# === MLX 内存缓存控制 ===
+MLX_CACHE_LIMIT = int(1.2 * 1024 ** 3)   # Metal缓存上限1.2GB
+MLX_CLEAR_AFTER_FILE = True             # 每个文件结束强制清理缓存
+
 # ====================== 字幕常量（与comfyui节点保持完全一致） ==================
 SUBTITLE_MAX_CHARS = 70
 SUBTITLE_MAX_DURATION_S = 6.0
 SUBTITLE_SPLIT_PUNCT = "，。！？；"
 SUBTITLE_SPLIT_PUNCT_EN = ",.!?;"
 TRIM_PUNCT_EXCEPT = "！？!?"
+
 # 后置合并配置：切分完成后合并连续相同文本片段
 MERGE_POST_CONSECUTIVE_SAME = True
 POST_MERGE_MAX_GAP = 0.8   # 两段之间间隙大于该秒数，即使文本相同也不合并
+
 # 短碎片降噪配置
 DENOISE_MIN_DUR = 0.25
 DENOISE_MAX_GAP = 0.25
+
 # 默认本地模型目录
 #DEFAULT_MODEL_DIR = "/Users/felix/mlx/whisper-large-v3-turbo"
 DEFAULT_MODEL_DIR = "/Users/felix/mlx/whisper-large-v3-mlx"
+
 # 支持的视频后缀，ffmpeg提取音频
 VIDEO_SUFFIXES = {".mp4", ".mov", ".mkv", ".avi", ".flv", ".webm"}
 # 原生支持音频后缀
 AUDIO_SUFFIXES = {".wav", ".mp3", ".m4a", ".flac"}
 ALL_SUPPORTED = VIDEO_SUFFIXES.union(AUDIO_SUFFIXES)
+
+
+def filter_zero_empty_segments(seg_list):
+    """
+    剔除零时长、strip后为空文本的seg，防止插入相同文本片段中间打断缓冲区合并逻辑
+    """
+    out = []
+    for seg in seg_list:
+        dur = seg["end"] - seg["start"]
+        txt = seg["text"].strip()
+        if dur < 1e-3 or len(txt) == 0:
+            continue
+        out.append(seg)
+    return out
+
+
+def filter_short_duplicate_fragments(seg_list,
+                                     enable: bool,
+                                     min_dur: float,
+                                     max_gap: float):
+    """
+    过滤：连续、文本完全相同、时间极短的副本碎片
+    逻辑：
+        1. 当前seg时长 < min_dur
+        2. 和上一条输出seg的text.strip()完全一致
+        3. 当前start - 上一条end <= max_gap
+        → 丢弃当前这个短重复碎片，保留第一条
+    """
+    if not enable:
+        return seg_list
+    if not seg_list:
+        return []
+    total_in = len(seg_list)
+    dropped_cnt = 0
+    out = []
+    for seg in seg_list:
+        s = seg["start"]
+        e = seg["end"]
+        txt = seg["text"].strip()
+        dur = e - s
+        if out:
+            last = out[-1]
+            last_txt = last["text"].strip()
+            gap = s - last["end"]
+            if dur < min_dur and txt == last_txt and gap <= max_gap:
+                if DEBUG_SHORT_DUP_LOG:
+                    print(f"[ShortDup DEBUG] DROP dup fragment | start={s:.2f} end={e:.2f} dur={dur:.2f} gap={gap:.2f} text={repr(txt)}")
+                dropped_cnt += 1
+                continue
+        out.append(seg)
+    if DEBUG_SHORT_DUP_LOG:
+        print(f"[ShortDup STAT] in={total_in}, dropped_dup={dropped_cnt}, out={len(out)}")
+    return out
+
+
+def buffer_merge_same_text(seg_list, enable: bool):
+    """
+    缓冲区合并连续完全相同文本片段：
+    - 文本strip相同就持续压入buffer，不输出
+    - 遇到文本不一样，把buffer合并成单条输出：start取buffer第一条，end取buffer最后一条
+    - 循环结束，刷出剩余buffer
+    """
+    if not enable:
+        return seg_list
+    if not seg_list:
+        return []
+    output = []
+    buf = []  # 缓冲区，存放连续文本相同的seg
+
+    def flush_buffer():
+        nonlocal output
+        if not buf:
+            return
+        first = buf[0]
+        last = buf[-1]
+        merged = {
+            "start": first["start"],
+            "end": last["end"],
+            "text": first["text"]
+        }
+        if DEBUG_BUFFER_MERGE_LOG:
+            print(f"[BufferMerge] flush count={len(buf)} | start={merged['start']:.2f} end={merged['end']:.2f} text={repr(merged['text'])}")
+        output.append(merged)
+        buf.clear()
+
+    for seg in seg_list:
+        current_txt = seg["text"].strip()
+        if not buf:
+            buf.append(seg)
+        else:
+            buf_head_txt = buf[0]["text"].strip()
+            if current_txt == buf_head_txt:
+                buf.append(seg)
+            else:
+                flush_buffer()
+                buf.append(seg)
+    # 循环结束刷剩余
+    flush_buffer()
+    return output
 
 
 def check_ffmpeg_available() -> bool:
@@ -143,7 +265,6 @@ def denoise_overlap_fragments(seg_list, min_dur: float = 0.25, max_gap: float = 
             continue
         last = res[-1]
         gap = s - last["end"]
-        # 当前是极短碎片，时间紧贴上一条：文本拼接，更新结束时间
         if dur < min_dur and gap <= max_gap:
             last["end"] = e
             last["text"] = last["text"].strip() + " " + txt.strip()
@@ -164,7 +285,6 @@ def merge_post_process(seg_list, max_gap: float):
         current_text = seg["text"].strip()
         current_start = seg["start"]
         current_end = seg["end"]
-        # 列表为空直接压入第一条
         if not result:
             result.append({
                 "start": current_start,
@@ -175,7 +295,6 @@ def merge_post_process(seg_list, max_gap: float):
         last = result[-1]
         last_text = last["text"].strip()
         gap = current_start - last["end"]
-        # 全部条件满足：连续、文本相同、间隙在阈值内 → 合并，更新end时间
         if last_text == current_text and gap <= max_gap:
             last["end"] = current_end
         else:
@@ -297,42 +416,52 @@ def process_single_file(
     suffix = audio_file.suffix.lower()
     if suffix not in ALL_SUPPORTED:
         raise RuntimeError(f"不支持的文件后缀 {suffix}；支持音频{list(AUDIO_SUFFIXES)} 视频{list(VIDEO_SUFFIXES)}")
-    # 保存原始文件信息，输出字幕沿用原文件名
     original_stem = audio_file.stem
     original_parent = audio_file.parent
     work_audio_path: Path
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp_dir = Path(tmpdir)
         if suffix in VIDEO_SUFFIXES:
-            # ======视频文件，ffmpeg提取临时wav======
             if not check_ffmpeg_available():
                 raise RuntimeError("检测不到ffmpeg！解析视频需要系统安装ffmpeg并加入PATH")
             temp_wav = tmp_dir / "extracted_audio.wav"
             extract_audio_from_video(audio_file, temp_wav)
             work_audio_path = temp_wav
         else:
-            # 普通音频直接使用原文件
             work_audio_path = audio_file
         info_obj = sf.info(str(work_audio_path))
         dur = info_obj.duration
         print(f"⏱️ 媒体总时长 = {dur:.2f}s")
         lang_arg = None if language == "auto" else language
-        print(  f"🔧 调用mlx‑whisper推理，"
-                f"word_timestamps={word_timestamps}, "
-                f"condition_on_previous_text={condition_on_previous_text}, "
-                f"compression_ratio_threshold={COMPRESSION_RATIO_THRESHOLD}, "
-                f"no_speech_threshold={NO_SPEECH_THRESHOLD}"
-                )
-        result = transcribe(
-            audio=str(work_audio_path),
-            path_or_hf_repo=model_dir,
-            word_timestamps=word_timestamps,
-            language=lang_arg,
-            verbose=verbose,
-            condition_on_previous_text=condition_on_previous_text,
-            compression_ratio_threshold=COMPRESSION_RATIO_THRESHOLD,
-            no_speech_threshold=NO_SPEECH_THRESHOLD
+        print(
+            f"🔧 调用mlx‑whisper推理，"
+            f"word_timestamps={word_timestamps}, "
+            f"condition_on_previous_text={condition_on_previous_text}, "
+            f"compression_ratio_threshold={COMPRESSION_RATIO_THRESHOLD}, "
+            f"no_speech_threshold={NO_SPEECH_THRESHOLD}, "
+            f"logprob_threshold={LOGPROB_THRESHOLD}"
         )
+        mx.set_cache_limit(MLX_CACHE_LIMIT)
+        result = None
+        try:
+            result = transcribe(
+                audio=str(work_audio_path),
+                path_or_hf_repo=model_dir,
+                word_timestamps=word_timestamps,
+                language=lang_arg,
+                verbose=verbose,
+                condition_on_previous_text=condition_on_previous_text,
+                compression_ratio_threshold=COMPRESSION_RATIO_THRESHOLD,
+                no_speech_threshold=NO_SPEECH_THRESHOLD,
+                logprob_threshold=LOGPROB_THRESHOLD
+            )
+        finally:
+            if MLX_CLEAR_AFTER_FILE:
+                gc.collect()
+                mx.clear_cache()
+                print(f"📊 MLX内存统计 | Active:{mx.get_active_memory()/1e9:.2f}GB "
+                      f"Cache:{mx.get_cache_memory()/1e9:.2f}GB "
+                      f"Peak:{mx.get_peak_memory()/1e9:.2f}GB")
         raw_segments = result.get("segments", [])
         if not no_split_subtitle:
             all_punct = SUBTITLE_SPLIT_PUNCT + SUBTITLE_SPLIT_PUNCT_EN
@@ -342,15 +471,25 @@ def process_single_file(
                 max_dur=SUBTITLE_MAX_DURATION_S,
                 puncts=all_punct
             )
-            # 第一步：降噪，吃掉毫秒级毛刺碎片
+            # 新增：剔除零时长、空文本碎片，保证数组相邻关系真实有效
+            local_segs = filter_zero_empty_segments(local_segs)
+            # 1.基础毛刺降噪
             local_segs = denoise_overlap_fragments(local_segs, min_dur=DENOISE_MIN_DUR, max_gap=DENOISE_MAX_GAP)
-            # 第二步：原有逻辑，只合并文本完全一模一样的连续片段
+            # 2.丢弃极短重复副本碎片
+            local_segs = filter_short_duplicate_fragments(
+                local_segs,
+                enable=FILTER_SHORT_DUPLICATE_ENABLE,
+                min_dur=SHORT_DUP_MIN_DUR,
+                max_gap=SHORT_DUP_MAX_GAP
+            )
+            # 3.缓冲区合并【数组直接相邻、文本完全相同】多条seg，取首条start、末条end
+            local_segs = buffer_merge_same_text(local_segs, enable=BUFFER_MERGE_SAME_ENABLE)
+            # 4.原有合并逻辑
             if MERGE_POST_CONSECUTIVE_SAME:
                 all_segments = merge_post_process(local_segs, max_gap=POST_MERGE_MAX_GAP)
             else:
                 all_segments = local_segs
         else:
-            # no‑split‑subtitle模式：完全不切分，跳过后置合并与降噪，保留原始
             local_segs = []
             for seg in raw_segments:
                 d = {
@@ -363,7 +502,6 @@ def process_single_file(
                     local_segs.append(d)
             all_segments = local_segs
         print(f"\n✅识别完成；有效字幕段：{len(all_segments)}")
-    # 退出临时目录块，临时wav自动被删除
     out_base = original_parent / original_stem
     if out_format == "txt":
         save_as_txt_merged(all_segments, Path(f"{out_base}.txt"))
@@ -389,7 +527,6 @@ def process_single_file(
     return final_out
 
 
-# ---------- 新增：可供外部import调用的批量处理函数 ----------
 def batch_process_files(
     file_list,
     model_dir,
@@ -499,6 +636,7 @@ def main():
     parser.add_argument("--lrc-artist", default="", help="LRC ar艺术家标签")
     parser.add_argument("--lrc-album", default="", help="LRC al专辑标签")
     parser.add_argument("--lrc-by", default="MLX‑Whisper‑CLI", help="LRC by生成工具标识")
+
     args = parser.parse_args()
 
     print(f"🚀 MLX‑Whisper CLI；共 {len(args.audio_files)} 个待处理文件")
@@ -509,14 +647,14 @@ def main():
         print(f"🔗 后置合并连续相同片段开启，最大间隙 {POST_MERGE_MAX_GAP}s，碎片降噪 min_dur={DENOISE_MIN_DUR}")
     else:
         print(f"⚠️ 字幕自动切分已关闭，输出原始segments，跳过后置合并与降噪")
-    # 简单校验模型目录存在
+
     model_path = Path(args.model_dir)
     if not model_path.is_dir():
         raise NotADirectoryError(f"模型目录不存在：{model_path}")
     config_json = model_path / "config.json"
     if not config_json.exists():
         raise FileNotFoundError(f"模型目录缺少config.json，请检查：{config_json}")
-    # 复用抽出来的公共批量函数
+
     success_count, fail_count = batch_process_files(
         file_list=args.audio_files,
         model_dir=model_path,
@@ -531,6 +669,7 @@ def main():
         lrc_album=args.lrc_album,
         lrc_by=args.lrc_by
     )
+
     print(f"\n{'='*70}")
     print(f"🏁批量任务结束；成功：{success_count} 个，失败：{fail_count} 个")
     print(f"{'='*70}")
