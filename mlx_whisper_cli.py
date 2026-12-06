@@ -53,7 +53,6 @@ DENOISE_MIN_DUR = 0.25
 DENOISE_MAX_GAP = 0.25
 
 # 默认本地模型目录
-#DEFAULT_MODEL_DIR = "/Users/felix/mlx/whisper-large-v3-turbo"
 DEFAULT_MODEL_DIR = "/Users/felix/mlx/whisper-large-v3-mlx"
 
 # 支持的视频后缀，ffmpeg提取音频
