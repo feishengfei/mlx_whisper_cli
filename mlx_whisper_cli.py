@@ -15,25 +15,21 @@ import subprocess
 from pathlib import Path
 import soundfile as sf
 from mlx_whisper import transcribe
-
 # ====================== 字幕常量（与comfyui节点保持完全一致） ==================
 SUBTITLE_MAX_CHARS = 70
 SUBTITLE_MAX_DURATION_S = 6.0
 SUBTITLE_SPLIT_PUNCT = "，。！？；"
 SUBTITLE_SPLIT_PUNCT_EN = ",.!?;"
 TRIM_PUNCT_EXCEPT = "！？!?"
-
 # 后置合并配置：切分完成后合并连续相同文本片段
 MERGE_POST_CONSECUTIVE_SAME = True
 POST_MERGE_MAX_GAP = 0.8   # 两段之间间隙大于该秒数，即使文本相同也不合并
-
 # 短碎片降噪配置
 DENOISE_MIN_DUR = 0.25
 DENOISE_MAX_GAP = 0.25
-
 # 默认本地模型目录
-DEFAULT_MODEL_DIR = "/Users/felix/mlx/whisper-large-v3-turbo"
-
+#DEFAULT_MODEL_DIR = "/Users/felix/mlx/whisper-large-v3-turbo"
+DEFAULT_MODEL_DIR = "/Users/felix/mlx/whisper-large-v3-mlx"
 # 支持的视频后缀，ffmpeg提取音频
 VIDEO_SUFFIXES = {".mp4", ".mov", ".mkv", ".avi", ".flv", ".webm"}
 # 原生支持音频后缀
@@ -97,7 +93,6 @@ def split_by_text_ratio_interpolate(seg_items, max_chars: int, max_dur: float, p
         if not full_text or seg_total_dur <= 1e-6:
             out.append({"start": seg_start, "end": seg_end, "text": full_text})
             continue
-
         pieces = []
         pos = 0
         text_len = len(full_text)
@@ -111,11 +106,9 @@ def split_by_text_ratio_interpolate(seg_items, max_chars: int, max_dur: float, p
             if chunk:
                 pieces.append(chunk)
             pos = end_pos
-
         if len(pieces) == 0:
             out.append({"start": seg_start, "end": seg_end, "text": full_text})
             continue
-
         total_char = sum(len(p) for p in pieces)
         cur_t = seg_start
         for piece in pieces:
@@ -290,7 +283,8 @@ def process_single_file(
     lrc_artist: str,
     lrc_album: str,
     lrc_by: str,
-    no_split_subtitle: bool
+    no_split_subtitle: bool,
+    condition_on_previous_text: bool
 ) -> Path:
     print(f"\n{'='*60}")
     print(f"🎵 处理输入文件: {audio_file.resolve()}")
@@ -320,16 +314,16 @@ def process_single_file(
         dur = info_obj.duration
         print(f"⏱️ 媒体总时长 = {dur:.2f}s")
         lang_arg = None if language == "auto" else language
-        print(f"🔧 调用mlx‑whisper推理，word_timestamps={word_timestamps}")
+        print(f"🔧 调用mlx‑whisper推理，word_timestamps={word_timestamps}, condition_on_previous_text={condition_on_previous_text}")
         result = transcribe(
             audio=str(work_audio_path),
             path_or_hf_repo=model_dir,
             word_timestamps=word_timestamps,
             language=lang_arg,
-            verbose=verbose
+            verbose=verbose,
+            condition_on_previous_text=condition_on_previous_text
         )
         raw_segments = result.get("segments", [])
-
         if not no_split_subtitle:
             all_punct = SUBTITLE_SPLIT_PUNCT + SUBTITLE_SPLIT_PUNCT_EN
             local_segs = split_by_text_ratio_interpolate(
@@ -358,7 +352,6 @@ def process_single_file(
                 if d["text"]:
                     local_segs.append(d)
             all_segments = local_segs
-
         print(f"\n✅识别完成；有效字幕段：{len(all_segments)}")
     # 退出临时目录块，临时wav自动被删除
     out_base = original_parent / original_stem
@@ -385,6 +378,7 @@ def process_single_file(
     print(f"📄输出字幕文件: {final_out.resolve()}")
     return final_out
 
+
 # ---------- 新增：可供外部import调用的批量处理函数 ----------
 def batch_process_files(
     file_list,
@@ -394,6 +388,7 @@ def batch_process_files(
     word_timestamps,
     verbose,
     no_split_subtitle,
+    condition_on_previous_text: bool,
     lrc_title="",
     lrc_artist="",
     lrc_album="",
@@ -420,7 +415,8 @@ def batch_process_files(
                 lrc_artist=lrc_artist,
                 lrc_album=lrc_album,
                 lrc_by=lrc_by,
-                no_split_subtitle=no_split_subtitle
+                no_split_subtitle=no_split_subtitle,
+                condition_on_previous_text=condition_on_previous_text
             )
             success_count += 1
         except Exception as e:
@@ -429,6 +425,7 @@ def batch_process_files(
             traceback.print_exc()
             fail_count += 1
     return success_count, fail_count
+
 
 def main():
     parser = argparse.ArgumentParser(
@@ -481,6 +478,12 @@ def main():
         default=False,
         help="关闭自动字幕切分，输出原始ASR segment，调试用；同时跳过后置合并、降噪逻辑"
     )
+    parser.add_argument(
+        "-p", "--previous",
+        action="store_true",
+        default=False,
+        help="开启 condition_on_previous_text(默认关闭False，带上此参数为True；长音频易引发文本幻觉重复)"
+    )
     # LRC元标签
     parser.add_argument("--lrc-title", default="", help="LRC ti标题标签，仅‑‑out‑format=lrc生效")
     parser.add_argument("--lrc-artist", default="", help="LRC ar艺术家标签")
@@ -490,12 +493,12 @@ def main():
 
     print(f"🚀 MLX‑Whisper CLI；共 {len(args.audio_files)} 个待处理文件")
     print(f"🔧 使用模型目录: {args.model_dir}")
+    print(f"🔧 condition_on_previous_text = {args.previous}")
     if not args.no_split_subtitle:
         print(f"✂️ 字幕自动切分开启 max_chars={SUBTITLE_MAX_CHARS}, max_dur={SUBTITLE_MAX_DURATION_S}s")
         print(f"🔗 后置合并连续相同片段开启，最大间隙 {POST_MERGE_MAX_GAP}s，碎片降噪 min_dur={DENOISE_MIN_DUR}")
     else:
         print(f"⚠️ 字幕自动切分已关闭，输出原始segments，跳过后置合并与降噪")
-
     # 简单校验模型目录存在
     model_path = Path(args.model_dir)
     if not model_path.is_dir():
@@ -503,7 +506,6 @@ def main():
     config_json = model_path / "config.json"
     if not config_json.exists():
         raise FileNotFoundError(f"模型目录缺少config.json，请检查：{config_json}")
-
     # 复用抽出来的公共批量函数
     success_count, fail_count = batch_process_files(
         file_list=args.audio_files,
@@ -513,12 +515,12 @@ def main():
         word_timestamps=args.word_timestamps,
         verbose=args.verbose,
         no_split_subtitle=args.no_split_subtitle,
+        condition_on_previous_text=args.previous,
         lrc_title=args.lrc_title,
         lrc_artist=args.lrc_artist,
         lrc_album=args.lrc_album,
         lrc_by=args.lrc_by
     )
-
     print(f"\n{'='*70}")
     print(f"🏁批量任务结束；成功：{success_count} 个，失败：{fail_count} 个")
     print(f"{'='*70}")
@@ -527,5 +529,4 @@ def main():
 
 
 if __name__ == "__main__":
-    import pysrt
     main()
