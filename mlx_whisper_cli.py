@@ -15,6 +15,9 @@ import subprocess
 from pathlib import Path
 import soundfile as sf
 from mlx_whisper import transcribe
+# 幻觉抑制硬编码参数（暂不暴露CLI，如需调参修改此处）
+COMPRESSION_RATIO_THRESHOLD = 2.4
+NO_SPEECH_THRESHOLD = 0.6
 # ====================== 字幕常量（与comfyui节点保持完全一致） ==================
 SUBTITLE_MAX_CHARS = 70
 SUBTITLE_MAX_DURATION_S = 6.0
@@ -314,14 +317,21 @@ def process_single_file(
         dur = info_obj.duration
         print(f"⏱️ 媒体总时长 = {dur:.2f}s")
         lang_arg = None if language == "auto" else language
-        print(f"🔧 调用mlx‑whisper推理，word_timestamps={word_timestamps}, condition_on_previous_text={condition_on_previous_text}")
+        print(  f"🔧 调用mlx‑whisper推理，"
+                f"word_timestamps={word_timestamps}, "
+                f"condition_on_previous_text={condition_on_previous_text}, "
+                f"compression_ratio_threshold={COMPRESSION_RATIO_THRESHOLD}, "
+                f"no_speech_threshold={NO_SPEECH_THRESHOLD}"
+                )
         result = transcribe(
             audio=str(work_audio_path),
             path_or_hf_repo=model_dir,
             word_timestamps=word_timestamps,
             language=lang_arg,
             verbose=verbose,
-            condition_on_previous_text=condition_on_previous_text
+            condition_on_previous_text=condition_on_previous_text,
+            compression_ratio_threshold=COMPRESSION_RATIO_THRESHOLD,
+            no_speech_threshold=NO_SPEECH_THRESHOLD
         )
         raw_segments = result.get("segments", [])
         if not no_split_subtitle:
