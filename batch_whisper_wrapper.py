@@ -58,6 +58,12 @@ def main():
     parser.add_argument("--lrc-artist", default="")
     parser.add_argument("--lrc-album", default="")
     parser.add_argument("--lrc-by", default="MLX‑Whisper‑CLI")
+    parser.add_argument(
+        "-p", "--previous",
+        action="store_true",
+        default=False,
+        help="开启 condition_on_previous_text(默认关闭False，带上此参数为True；长音频易引发文本幻觉重复)"
+    )
 
     args = parser.parse_args()
 
@@ -105,6 +111,7 @@ def main():
         word_timestamps=args.word_timestamps,
         verbose=args.verbose,
         no_split_subtitle=args.no_split_subtitle,
+        condition_on_previous_text=args.previous,
         lrc_title=args.lrc_title,
         lrc_artist=args.lrc_artist,
         lrc_album=args.lrc_album,
